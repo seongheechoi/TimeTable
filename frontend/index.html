@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>주간 시간표</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+    <style>
+        * { font-family: 'Noto Sans KR', sans-serif; }
+        .schedule-block {
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+            cursor: pointer;
+        }
+        .schedule-block:hover {
+            transform: scale(1.03);
+            box-shadow: 0 8px 25px -5px rgba(0, 0, 0, 0.25);
+            z-index: 10;
+        }
+        .modal-overlay {
+            backdrop-filter: blur(4px);
+            animation: fadeIn 0.2s ease;
+        }
+        .modal-content {
+            animation: slideUp 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes slideUp { from { opacity: 0; transform: translateY(30px); } to { opacity: 1; transform: translateY(0); } }
+        .time-label { writing-mode: horizontal-tb; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; border-radius: 10px; }
+        ::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 10px; }
+        ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+        .toast {
+            animation: toastIn 0.4s ease, toastOut 0.4s ease 2.6s forwards;
+        }
+        @keyframes toastIn { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
+        @keyframes toastOut { from { opacity: 1; } to { opacity: 0; } }
+    </style>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: { 50: '#eff6ff', 100: '#dbeafe', 500: '#3b82f6', 600: '#2563eb', 700: '#1d4ed8' },
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+<body class="bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-50 min-h-screen">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useCallback, useRef } = React;
+
+        // ─── Constants ───────────────────────────────────
+        const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
+        const DAY_LABELS = {
+            "월": "월요일 MON", "화": "화요일 TUE", "수": "수요일 WED",
+            "목": "목요일 THU", "금": "금요일 FRI", "토": "토요일 SAT", "일": "일요일 SUN"
+        };
+        const START_HOUR = 4; // 시간표 시작 시간 (변경 시 이 값만 수정)
+        const END_HOUR = 24;  // 시간표 종료 시간 (24 = 자정)
+        const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => i + START_HOUR); // 04:00 ~ 24:00
+        const PRESET_COLORS = [
+            { name: "피아노", color: "#9333EA" },
+            { name: "피아노 레슨 및 연습", color: "#7C3AED" },
+            { name: "수학", color: "#F97316" },
+            { name: "뮤플", color: "#F97316" },
+            { name: "검정고시", color: "#22C55E" },
+            { name: "작곡 숙제", color: "#22C55E" },
+            { name: "작곡 레슨", color: "#4F46E5" },
+            { name: "수영", color: "#06B6D4" },
+            { name: "EBS", color: "#EAB308" },
+            { name: "예배 및 성가대", color: "#3B82F6" },
+            { name: "낮잠 및 휴식", color: "#34D399" },
+        ];
+
+        const API_BASE = window.location.origin;
+
+        // ─── Helper ──────────────────────────────────────
+        function timeToRow(time) {
+            const [h, m] = time.split(":").map(Number);
+            return (h - START_HOUR) * 4 + Math.floor(m / 15);
+        }
+        function rowSpan(start, end) {
+            return timeToRow(end) - timeToRow(start);
+        }
+        function hexToRgba(hex, alpha) {
+            const r = parseInt(hex.slice(1, 3), 16);
+            const g = parseInt(hex.slice(3, 5), 16);
+            const b = parseInt(hex.slice(5, 7), 16);
+            return `rgba(${r},${g},${b},${alpha})`;
+        }
+        function darken(hex, amount = 0.15) {
+            const r = Math.max(0, parseInt(hex.slice(1, 3), 16) - 255 * amount);
+            const g = Math.max(0, parseInt(hex.slice(3, 5), 16) - 255 * amount);
+            const b = Math.max(0, parseInt(hex.slice(5, 7), 16) - 255 * amount);
+            return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+        }
+
+        // ─── Toast Component ─────────────────────────────
+        function Toast({ message, type }) {
+            if (!message) return null;
+            const bg = type === "success" ? "bg-emerald-500" : type === "error" ? "bg-red-500" : "bg-blue-500";
+            return (
+                <div className={`toast fixed bottom-6 right-6 ${bg} text-white px-6 py-3 rounded-xl shadow-2xl text-sm font-medium z-50 flex items-center gap-2`}>
+                    {type === "success" && <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>}
+                    {type === "error" && <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>}
+                    {message}
+                </div>
+            );
+        }
+
+        // ─── Quick Add Templates ─────────────────────────
+        const QUICK_TEMPLATES = [
+            { subject: "피아노", color: "#9333EA", note: "", duration: 1 },
+            { subject: "피아노 2h", color: "#9333EA", note: "", duration: 2, displaySubject: "피아노" },
+            { subject: "피아노 레슨 및 연습", color: "#7C3AED", note: "", duration: 2 },
+            { subject: "수학", color: "#F97316", note: "", duration: 1 },
+            { subject: "뮤플", color: "#F97316", note: "", duration: 2 },
+            { subject: "작곡 레슨", color: "#4F46E5", note: "", duration: 2 },
+            { subject: "작곡 숙제", color: "#22C55E", note: "", duration: 1 },
+            { subject: "수영", color: "#06B6D4", note: "", duration: 2 },
+            { subject: "EBS", color: "#EAB308", note: "", duration: 1 },
+            { subject: "검정고시", color: "#22C55E", note: "", duration: 1 },
+        ];
+
+        // ─── Modal Component ─────────────────────────────
+        function Modal({ block, onClose, onSave, onDelete, onCopy, isNew }) {
+            const [form, setForm] = useState({
+                day: block?.day || "월",
+                start_time: block?.start_time || "09:00",
+                end_time: block?.end_time || "10:00",
+                subject: block?.subject || "",
+                color: block?.color || "#4CAF50",
+                note: block?.note || "",
+            });
+
+            const handleChange = (field, value) => {
+                setForm(prev => {
+                    const next = { ...prev, [field]: value };
+                    // 과목 선택 시 자동 색상 매칭
+                    if (field === "subject") {
+                        const preset = PRESET_COLORS.find(p => p.name === value);
+                        if (preset) next.color = preset.color;
+                    }
+                    return next;
+                });
+            };
+
+            return (
+                <div className="modal-overlay fixed inset-0 bg-black/40 flex items-center justify-center z-40 p-4" onClick={onClose}>
+                    <div className="modal-content bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden" onClick={e => e.stopPropagation()}>
+                        {/* Header */}
+                        <div className="px-6 py-5 border-b border-slate-100" style={{ background: `linear-gradient(135deg, ${hexToRgba(form.color, 0.1)}, ${hexToRgba(form.color, 0.05)})` }}>
+                            <div className="flex items-center justify-between">
+                                <h2 className="text-xl font-bold text-slate-800">
+                                    {isNew ? "✨ 새 일정 추가" : "📝 일정 수정"}
+                                </h2>
+                                <button onClick={onClose} className="text-slate-400 hover:text-slate-600 transition p-1 rounded-lg hover:bg-slate-100">
+                                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Body */}
+                        <div className="px-6 py-5 space-y-5">
+                            {/* Day & Time */}
+                            <div className="grid grid-cols-3 gap-3">
+                                <div>
+                                    <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">요일</label>
+                                    <select value={form.day} onChange={e => handleChange("day", e.target.value)}
+                                        className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-slate-50 hover:bg-white transition">
+                                        {DAYS.map(d => <option key={d} value={d}>{d}요일</option>)}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">시작</label>
+                                    <input type="time" value={form.start_time} onChange={e => handleChange("start_time", e.target.value)}
+                                        className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-slate-50 hover:bg-white transition" />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">종료</label>
+                                    <input type="time" value={form.end_time} onChange={e => handleChange("end_time", e.target.value)}
+                                        className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-slate-50 hover:bg-white transition" />
+                                </div>
+                            </div>
+
+                            {/* Subject */}
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">과목</label>
+                                <input type="text" value={form.subject} onChange={e => handleChange("subject", e.target.value)}
+                                    placeholder="과목명을 입력하세요"
+                                    className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-slate-50 hover:bg-white transition" />
+                                <div className="flex flex-wrap gap-2 mt-2">
+                                    {PRESET_COLORS.map(p => (
+                                        <button key={p.name} onClick={() => { handleChange("subject", p.name); }}
+                                            className={`px-3 py-1 rounded-full text-xs font-medium transition-all ${form.subject === p.name ? 'ring-2 ring-offset-1 shadow-md scale-105' : 'opacity-70 hover:opacity-100'}`}
+                                            style={{ backgroundColor: hexToRgba(p.color, 0.15), color: darken(p.color, 0.1), borderColor: p.color, ringColor: p.color }}>
+                                            {p.name}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            {/* Color */}
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">색상</label>
+                                <div className="flex items-center gap-3">
+                                    <input type="color" value={form.color} onChange={e => handleChange("color", e.target.value)}
+                                        className="w-12 h-10 rounded-lg border-2 border-slate-200 cursor-pointer p-0.5" />
+                                    <div className="flex-1 h-10 rounded-xl flex items-center px-4 text-white text-sm font-medium shadow-inner"
+                                        style={{ backgroundColor: form.color }}>
+                                        미리보기: {form.subject || "과목명"}
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Note */}
+                            <div>
+                                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase tracking-wider">메모</label>
+                                <textarea value={form.note} onChange={e => handleChange("note", e.target.value)}
+                                    placeholder="메모를 입력하세요 (선택)"
+                                    rows={2}
+                                    className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-slate-50 hover:bg-white transition resize-none" />
+                            </div>
+                        </div>
+
+                        {/* Footer */}
+                        <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
+                            <div className="flex gap-2">
+                                {!isNew && (
+                                    <button onClick={() => onDelete(block.id)}
+                                        className="px-4 py-2 text-red-600 bg-red-50 hover:bg-red-100 rounded-xl text-sm font-medium transition flex items-center gap-1.5">
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                        삭제
+                                    </button>
+                                )}
+                                {!isNew && (
+                                    <button onClick={() => onCopy(form)}
+                                        className="px-4 py-2 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl text-sm font-medium transition flex items-center gap-1.5">
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
+                                        복사
+                                    </button>
+                                )}
+                            </div>
+                            <div className="flex gap-2">
+                                <button onClick={onClose}
+                                    className="px-5 py-2 text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-xl text-sm font-medium transition">
+                                    취소
+                                </button>
+                                <button onClick={() => onSave({ ...form, id: block?.id })}
+                                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-medium transition shadow-lg shadow-blue-200">
+                                    {isNew ? "추가" : "저장"}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // ─── Schedule Block Component ────────────────────
+        function Block({ block, onClick }) {
+            const span = rowSpan(block.start_time, block.end_time);
+            const top = timeToRow(block.start_time);
+
+            return (
+                <div
+                    className="schedule-block absolute left-0.5 right-0.5 rounded-lg"
+                    style={{
+                        top: `${top * 15}px`,
+                        height: `${span * 15 - 2}px`,
+                        background: `linear-gradient(135deg, ${block.color}, ${darken(block.color, 0.05)})`,
+                        minHeight: "28px",
+                        overflow: "visible",
+                    }}
+                    onClick={() => onClick(block)}
+                >
+                    <div className="h-full flex flex-col justify-center px-1.5 py-0.5 text-white" style={{ overflow: 'visible' }}>
+                        <div className="font-bold text-sm leading-tight" style={{ textShadow: '0 1px 3px rgba(0,0,0,0.3)', whiteSpace: 'nowrap', letterSpacing: '0.02em' }}>
+                            {block.subject}
+                        </div>
+                        {span >= 3 && (
+                            <div className="text-[11px] opacity-90 leading-tight mt-0.5 font-medium" style={{ textShadow: '0 1px 2px rgba(0,0,0,0.2)', whiteSpace: 'nowrap' }}>
+                                {block.start_time}-{block.end_time}
+                            </div>
+                        )}
+                        {span >= 5 && block.note && (
+                            <div className="text-[10px] opacity-80 leading-tight mt-0.5" style={{ textShadow: '0 1px 2px rgba(0,0,0,0.15)', whiteSpace: 'nowrap' }}>
+                                {block.note}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        // ─── Legend Component ─────────────────────────────
+        function Legend() {
+            return (
+                <div className="flex flex-wrap items-center gap-3 px-1">
+                    {PRESET_COLORS.map(p => (
+                        <div key={p.name} className="flex items-center gap-1.5">
+                            <div className="w-3 h-3 rounded-sm shadow-sm" style={{ backgroundColor: p.color }}></div>
+                            <span className="text-xs text-slate-600 font-medium">{p.name}</span>
+                        </div>
+                    ))}
+                </div>
+            );
+        }
+
+        // ─── Stats Component ─────────────────────────────
+        function Stats({ schedule }) {
+            const subjectMap = {};
+            schedule.forEach(b => {
+                const [sh, sm] = b.start_time.split(":").map(Number);
+                const [eh, em] = b.end_time.split(":").map(Number);
+                const hours = (eh * 60 + em - sh * 60 - sm) / 60;
+                subjectMap[b.subject] = (subjectMap[b.subject] || 0) + hours;
+            });
+            const entries = Object.entries(subjectMap).sort((a, b) => b[1] - a[1]);
+            const total = entries.reduce((s, [, h]) => s + h, 0);
+
+            return (
+                <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-5 shadow-sm border border-white/50">
+                    <h3 className="text-sm font-bold text-slate-700 mb-3 flex items-center gap-2">
+                        <svg className="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" /></svg>
+                        주간 학습 통계
+                    </h3>
+                    <div className="text-2xl font-bold text-slate-800 mb-3">{total.toFixed(1)}<span className="text-sm font-normal text-slate-500 ml-1">시간 / 주</span></div>
+                    <div className="space-y-2">
+                        {entries.map(([subject, hours]) => {
+                            const preset = PRESET_COLORS.find(p => p.name === subject);
+                            const color = preset?.color || "#607D8B";
+                            const pct = total > 0 ? (hours / total) * 100 : 0;
+                            return (
+                                <div key={subject}>
+                                    <div className="flex items-center justify-between text-xs mb-0.5">
+                                        <span className="font-medium text-slate-700">{subject}</span>
+                                        <span className="text-slate-500">{hours.toFixed(1)}h ({pct.toFixed(0)}%)</span>
+                                    </div>
+                                    <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                                        <div className="h-full rounded-full transition-all duration-500" style={{ width: `${pct}%`, backgroundColor: color }}></div>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            );
+        }
+
+        // ─── Main App ────────────────────────────────────
+        function App() {
+            const [schedule, setSchedule] = useState([]);
+            const [modalBlock, setModalBlock] = useState(null);
+            const [isNewBlock, setIsNewBlock] = useState(false);
+            const [loading, setLoading] = useState(true);
+            const [toast, setToast] = useState({ message: "", type: "" });
+            const [saving, setSaving] = useState(false);
+            const [capturing, setCapturing] = useState(false);
+            const gridRef = useRef(null);
+
+            const showToast = (message, type = "success") => {
+                setToast({ message, type });
+                setTimeout(() => setToast({ message: "", type: "" }), 3000);
+            };
+
+            // Fetch schedule
+            const fetchSchedule = useCallback(async () => {
+                try {
+                    const res = await fetch(`${API_BASE}/get_schedule`);
+                    const data = await res.json();
+                    setSchedule(data.schedule || []);
+                } catch (err) {
+                    showToast("데이터를 불러오는데 실패했습니다.", "error");
+                } finally {
+                    setLoading(false);
+                }
+            }, []);
+
+            useEffect(() => { fetchSchedule(); }, [fetchSchedule]);
+
+            // Save all
+            const saveAll = async () => {
+                setSaving(true);
+                try {
+                    const res = await fetch(`${API_BASE}/save_schedule`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ schedule }),
+                    });
+                    const data = await res.json();
+                    setSchedule(data.schedule || []);
+                    showToast("저장되었습니다! 💾");
+                } catch (err) {
+                    showToast("저장에 실패했습니다.", "error");
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            // Add/Update block
+            const handleSave = async (form) => {
+                try {
+                    if (isNewBlock) {
+                        const res = await fetch(`${API_BASE}/add_block`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify(form),
+                        });
+                        const newBlock = await res.json();
+                        setSchedule(prev => [...prev, newBlock]);
+                        showToast("일정이 추가되었습니다! ✨");
+                    } else {
+                        const res = await fetch(`${API_BASE}/update_block/${form.id}`, {
+                            method: "PUT",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify(form),
+                        });
+                        const updated = await res.json();
+                        setSchedule(prev => prev.map(b => b.id === updated.id ? updated : b));
+                        showToast("일정이 수정되었습니다! ✏️");
+                    }
+                } catch (err) {
+                    showToast("작업에 실패했습니다.", "error");
+                }
+                setModalBlock(null);
+            };
+
+            // Delete block
+            const handleDelete = async (id) => {
+                try {
+                    await fetch(`${API_BASE}/delete_block/${id}`, { method: "DELETE" });
+                    setSchedule(prev => prev.filter(b => b.id !== id));
+                    showToast("일정이 삭제되었습니다 🗑️");
+                } catch (err) {
+                    showToast("삭제에 실패했습니다.", "error");
+                }
+                setModalBlock(null);
+            };
+
+            // Copy/Duplicate block → 모달을 닫고 복사된 내용으로 새 블록 추가 모달 열기
+            const handleCopy = (form) => {
+                setModalBlock(null);
+                setTimeout(() => {
+                    setModalBlock({
+                        day: form.day,
+                        start_time: form.start_time,
+                        end_time: form.end_time,
+                        subject: form.subject,
+                        color: form.color,
+                        note: form.note,
+                    });
+                    setIsNewBlock(true);
+                }, 100);
+                showToast("일정이 복사되었습니다. 요일/시간을 변경 후 추가하세요! 📋");
+            };
+
+            // Quick-add: 템플릿으로 빠른 추가
+            const handleQuickAdd = async (template, day, hour) => {
+                const h = String(hour).padStart(2, "0");
+                const eh = String(hour + template.duration).padStart(2, "0");
+                const block = {
+                    day,
+                    start_time: `${h}:00`,
+                    end_time: `${eh}:00`,
+                    subject: template.displaySubject || template.subject,
+                    color: template.color,
+                    note: template.note,
+                };
+                try {
+                    const res = await fetch(`${API_BASE}/add_block`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(block),
+                    });
+                    const newBlock = await res.json();
+                    setSchedule(prev => [...prev, newBlock]);
+                    showToast(`${template.displaySubject || template.subject} 추가 완료! ⚡`);
+                } catch (err) {
+                    showToast("추가에 실패했습니다.", "error");
+                }
+            };
+
+            // Reset
+            const handleReset = async () => {
+                if (!confirm("초기 데이터로 복원하시겠습니까? 현재 변경사항이 모두 사라집니다.")) return;
+                try {
+                    await fetch(`${API_BASE}/reset_schedule`, { method: "DELETE" });
+                    await fetchSchedule();
+                    showToast("초기 데이터로 복원되었습니다 🔄");
+                } catch (err) {
+                    showToast("복원에 실패했습니다.", "error");
+                }
+            };
+
+            // Screenshot / Print as image
+            const handleCapture = async () => {
+                if (!gridRef.current) return;
+                setCapturing(true);
+                try {
+                    // 캡처 전: 호버 효과 제거, 오버플로우 보이게 설정
+                    const el = gridRef.current;
+                    const origOverflow = el.style.overflow;
+                    el.style.overflow = 'visible';
+                    // 모든 자식 overflow도 visible로
+                    const overflowEls = el.querySelectorAll('*');
+                    const origStyles = [];
+                    overflowEls.forEach((child, i) => {
+                        origStyles[i] = child.style.overflow;
+                        child.style.overflow = 'visible';
+                    });
+
+                    const dpr = window.devicePixelRatio || 1;
+                    const captureScale = Math.max(4, dpr * 2); // 최소 4x, 고해상도 디스플레이면 더 높게
+
+                    const canvas = await html2canvas(el, {
+                        scale: captureScale,
+                        backgroundColor: '#ffffff',
+                        useCORS: true,
+                        logging: false,
+                        allowTaint: true,
+                        letterRendering: true,
+                        imageTimeout: 0,
+                        removeContainer: true,
+                    });
+
+                    // 캡처 후 원래 스타일 복원
+                    el.style.overflow = origOverflow;
+                    overflowEls.forEach((child, i) => {
+                        child.style.overflow = origStyles[i];
+                    });
+
+                    const link = document.createElement('a');
+                    link.download = `주간시간표_${new Date().toISOString().slice(0,10)}.png`;
+                    link.href = canvas.toDataURL('image/png', 1.0);
+                    link.click();
+                    showToast('이미지가 저장되었습니다! 📸');
+                } catch (err) {
+                    console.error(err);
+                    showToast('이미지 저장에 실패했습니다.', 'error');
+                } finally {
+                    setCapturing(false);
+                }
+            };
+
+            // Click on empty cell
+            const handleCellClick = (day, hour) => {
+                const h = String(hour).padStart(2, "0");
+                const eh = String(hour + 1).padStart(2, "0");
+                setModalBlock({ day, start_time: `${h}:00`, end_time: `${eh}:00`, subject: "", color: "#4CAF50", note: "" });
+                setIsNewBlock(true);
+            };
+
+            // Click on existing block
+            const handleBlockClick = (block) => {
+                setModalBlock(block);
+                setIsNewBlock(false);
+            };
+
+            const totalHeight = HOURS.length * 60; // 15 hours * 60px each
+
+            if (loading) {
+                return (
+                    <div className="min-h-screen flex items-center justify-center">
+                        <div className="text-center">
+                            <div className="w-16 h-16 mx-auto mb-4 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
+                            <p className="text-slate-500 font-medium">시간표를 불러오는 중...</p>
+                        </div>
+                    </div>
+                );
+            }
+
+            return (
+                <div className="min-h-screen p-4 md:p-6 lg:p-8">
+                    {/* Header */}
+                    <div className="max-w-[1600px] mx-auto mb-6">
+                        <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-5 shadow-sm border border-white/50">
+                            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                                <div>
+                                    <h1 className="text-2xl md:text-3xl font-bold bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
+                                        📅 주간 시간표
+                                    </h1>
+                                    <p className="text-sm text-slate-500 mt-1">클릭하여 일정을 수정하거나 빈 칸을 클릭하여 새 일정을 추가하세요</p>
+                                </div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <button onClick={() => { setModalBlock({ day: "월", start_time: "09:00", end_time: "10:00", subject: "", color: "#4CAF50", note: "" }); setIsNewBlock(true); }}
+                                        className="px-4 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-sm font-medium transition shadow-lg shadow-emerald-200 flex items-center gap-1.5">
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
+                                        일정 추가
+                                    </button>
+                                    <button onClick={saveAll} disabled={saving}
+                                        className={`px-4 py-2.5 text-white rounded-xl text-sm font-medium transition shadow-lg flex items-center gap-1.5 ${saving ? 'bg-blue-400 cursor-wait' : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'}`}>
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg>
+                                        {saving ? "저장 중..." : "전체 저장"}
+                                    </button>
+                                    <button onClick={handleCapture} disabled={capturing}
+                                        className={`px-4 py-2.5 text-white rounded-xl text-sm font-medium transition shadow-lg flex items-center gap-1.5 ${capturing ? 'bg-amber-400 cursor-wait' : 'bg-amber-500 hover:bg-amber-600 shadow-amber-200'}`}>
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+                                        {capturing ? '캡처 중...' : '사진 저장'}
+                                    </button>
+                                    <button onClick={handleReset}
+                                        className="px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-xl text-sm font-medium transition flex items-center gap-1.5">
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+                                        초기화
+                                    </button>
+                                </div>
+                            </div>
+                            <div className="mt-4 pt-4 border-t border-slate-100">
+                                <Legend />
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Timetable Grid + Stats */}
+                    <div className="max-w-[1600px] mx-auto flex flex-col xl:flex-row gap-6">
+                        {/* Grid */}
+                        <div className="flex-1 bg-white/80 backdrop-blur-sm rounded-2xl shadow-sm border border-white/50 overflow-hidden">
+                            <div className="overflow-x-auto">
+                                <div ref={gridRef} className="min-w-[800px] bg-white">
+                                    {/* Day Headers */}
+                                    <div className="grid grid-cols-[60px_repeat(7,1fr)] bg-gradient-to-r from-slate-50 to-slate-100 border-b border-slate-200 sticky top-0 z-20">
+                                        <div className="p-3 text-center text-xs font-semibold text-slate-400 border-r border-slate-200">시간</div>
+                                        {DAYS.map((day, i) => (
+                                            <div key={day} className={`p-3 text-center border-r border-slate-200 last:border-r-0 ${i >= 5 ? 'bg-blue-50/50' : ''}`}>
+                                                <div className="text-sm font-bold text-slate-700">{day}</div>
+                                                <div className="text-[10px] text-slate-400 uppercase tracking-wider">{DAY_LABELS[day].split(" ")[1]}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* Time Grid */}
+                                    <div className="grid grid-cols-[60px_repeat(7,1fr)]">
+                                        {/* Time labels column */}
+                                        <div className="border-r border-slate-200" style={{ height: `${totalHeight}px` }}>
+                                            {HOURS.map(hour => (
+                                                <div key={hour} className="h-[60px] flex items-start justify-center pt-1 border-b border-slate-100">
+                                                    <span className="text-[11px] font-medium text-slate-400">
+                                                        {String(hour).padStart(2, "0")}:00
+                                                    </span>
+                                                </div>
+                                            ))}
+                                        </div>
+
+                                        {/* Day columns */}
+                                        {DAYS.map((day, dayIdx) => {
+                                            const dayBlocks = schedule.filter(b => b.day === day);
+                                            return (
+                                                <div key={day} className={`relative border-r border-slate-200 last:border-r-0 ${dayIdx >= 5 ? 'bg-blue-50/20' : ''}`}
+                                                    style={{ height: `${totalHeight}px` }}>
+                                                    {/* Hour grid lines + click targets */}
+                                                    {HOURS.map(hour => (
+                                                        <div key={hour}
+                                                            className="h-[60px] border-b border-slate-100 hover:bg-blue-50/50 transition-colors cursor-pointer"
+                                                            onClick={() => handleCellClick(day, hour)}
+                                                        />
+                                                    ))}
+                                                    {/* Schedule blocks */}
+                                                    {dayBlocks.map(block => (
+                                                        <Block key={block.id} block={block} onClick={handleBlockClick} />
+                                                    ))}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Stats Sidebar + Quick Add */}
+                        <div className="xl:w-72 shrink-0 space-y-6">
+                            <Stats schedule={schedule} />
+
+                            {/* Quick Add Panel */}
+                            <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-5 shadow-sm border border-white/50">
+                                <h3 className="text-sm font-bold text-slate-700 mb-3 flex items-center gap-2">
+                                    <svg className="w-4 h-4 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                                    빠른 추가
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mb-3">요일·시간을 선택 후 과목을 클릭하면 바로 추가됩니다.</p>
+
+                                {/* Day & Hour selector */}
+                                <div className="grid grid-cols-2 gap-2 mb-3">
+                                    <div>
+                                        <label className="block text-[10px] font-semibold text-slate-400 mb-1 uppercase tracking-wider">요일</label>
+                                        <select id="qa-day" defaultValue="월"
+                                            className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs bg-slate-50 focus:ring-2 focus:ring-blue-500 outline-none">
+                                            {DAYS.map(d => <option key={d} value={d}>{d}요일</option>)}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] font-semibold text-slate-400 mb-1 uppercase tracking-wider">시작 시간</label>
+                                        <select id="qa-hour" defaultValue={9}
+                                            className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs bg-slate-50 focus:ring-2 focus:ring-blue-500 outline-none">
+                                            {HOURS.map(h => <option key={h} value={h}>{String(h).padStart(2,"0")}:00</option>)}
+                                        </select>
+                                    </div>
+                                </div>
+
+                                {/* Template buttons */}
+                                <div className="grid grid-cols-2 gap-1.5">
+                                    {QUICK_TEMPLATES.map((t, i) => (
+                                        <button key={i}
+                                            onClick={() => {
+                                                const day = document.getElementById('qa-day').value;
+                                                const hour = parseInt(document.getElementById('qa-hour').value);
+                                                handleQuickAdd(t, day, hour);
+                                            }}
+                                            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-all hover:scale-[1.03] active:scale-95 hover:shadow-md"
+                                            style={{
+                                                backgroundColor: hexToRgba(t.color, 0.12),
+                                                color: darken(t.color, 0.1),
+                                                border: `1px solid ${hexToRgba(t.color, 0.25)}`,
+                                            }}>
+                                            <div className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: t.color }}></div>
+                                            {t.subject}
+                                        </button>
+                                    ))}
+                                </div>
+
+                                <div className="mt-3 pt-3 border-t border-slate-100">
+                                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                                        💡 <b>팁:</b> 기존 일정을 클릭 → <b>복사</b> 버튼으로 같은 내용을 다른 요일/시간에 빠르게 복제할 수 있어요.
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Modal */}
+                    {modalBlock && (
+                        <Modal
+                            block={modalBlock}
+                            onClose={() => setModalBlock(null)}
+                            onSave={handleSave}
+                            onDelete={handleDelete}
+                            onCopy={handleCopy}
+                            isNew={isNewBlock}
+                        />
+                    )}
+
+                    {/* Toast */}
+                    <Toast message={toast.message} type={toast.type} />
+                </div>
+            );
+        }
+
+        ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    </script>
+</body>
+</html>
